@@ -4,3 +4,6 @@ __pycache__/
 
 # Your voice recordings and plots stay on your machine
 recordings/
+
+# The trained model: make it again with python train_harmony.py
+models/

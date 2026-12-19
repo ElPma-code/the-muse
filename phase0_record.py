@@ -10,7 +10,7 @@ import sounddevice as sd
 import soundfile as sf
 
 SAMPLE_RATE = 44100  # how many numbers describe one second of sound
-SECONDS = 5
+SECONDS = 10
 OUTPUT_FILE = Path("recordings/my_voice.wav")
 
 

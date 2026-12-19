@@ -3,3 +3,7 @@ sounddevice
 soundfile
 librosa
 matplotlib
+praat-parselmouth
+scikit-learn
+joblib
+music21
