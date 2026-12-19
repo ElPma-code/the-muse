@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+.DS_Store
+
+# Your voice recordings and plots stay on your machine
+recordings/

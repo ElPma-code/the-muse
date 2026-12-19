@@ -20,7 +20,7 @@ HIGHEST_NOTE = "C6"
 
 MAX_DRIFT = 0.7  # semitones a voice may wobble and still count as the same note
 MIN_NOTE_SECONDS = 0.1  # anything shorter is a slide or a glitch, not a note
-QUIET = 0.05  # ignore moments below 5% of your loudest singing (room noise, breaths)
+QUIET = 0.1  # ignore moments below 10% of your loudest singing (room noise, breaths)
 
 
 def detect_pitch(audio, sample_rate):

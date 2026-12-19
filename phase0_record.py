@@ -39,6 +39,8 @@ def main():
             "\nThat is almost silent. On a Mac, check System Settings > Privacy & Security >"
             "\nMicrophone, and allow the app you run this from. Then restart that app."
         )
+    elif loudest < 0.1:
+        print("\nA bit quiet. Move closer to the mic or sing louder, so you stand out from room noise.")
     elif loudest > 0.99:
         print("\nToo loud: the sound is being cut off (clipping). Move back from the mic.")
 
