@@ -2,9 +2,10 @@
 
 Run once:  python train_harmony.py
 
-Each song has a melody and three voices written to go with it. For every melody note, the
-model sees the notes around it and learns which of the 12 notes were in the chord below.
-That is supervised learning: examples with the right answer attached.
+Each song has a melody and three voices written to go with it: alto, tenor and bass. For
+every melody note, the model sees the notes around it and learns three things: which notes
+were in the chord, what the alto sang, and what the tenor sang. That is supervised
+learning: examples with the right answer attached.
 """
 
 import warnings
@@ -21,7 +22,7 @@ SCALES = {"major": [0, 2, 4, 5, 7, 9, 11], "minor": [0, 2, 3, 5, 7, 8, 10]}
 
 
 def read_song(path):
-    """Return one song as a melody, the chord under each note, and its key."""
+    """Return one song: its key, its melody, and what the other voices sang under each note."""
     score = corpus.parse(path)
     if len(score.parts) != 4:
         return None
@@ -32,20 +33,27 @@ def read_song(path):
     if voices[3][-1].pitches[0].pitchClass != home:
         return None  # these songs end on the home note, so here the key is in doubt
 
-    melody, chords = [], []
+    melody, others = [], []
     for note in score.parts[0].stripTies().flatten().notes:
         # Look just after the note starts, to see what all four voices are singing.
         moment = note.offset + min(note.quarterLength, 1) / 4
-        chord = {
-            pitch.pitchClass
+        now = [
+            [n.pitches[-1].midi for n in voice if n.offset <= moment < n.offset + n.quarterLength]
             for voice in voices
-            for other in voice
-            if other.offset <= moment < other.offset + other.quarterLength
-            for pitch in other.pitches
-        }
-        melody.append(note.pitches[-1].midi)
-        chords.append(chord)
-    return {"melody": melody, "chords": chords, "home": home, "mode": key.mode}
+        ]
+        if all(now):  # skip the moments where a voice is resting
+            melody.append(note.pitches[-1].midi)
+            others.append([voice[0] for voice in now[1:]])  # alto, tenor, bass
+    return {"melody": melody, "others": others, "home": home, "mode": key.mode}
+
+
+def right_answers(song):
+    """Return 36 yes/no values per melody note: 12 for the chord, 12 for alto, 12 for tenor."""
+    rows = []
+    for note, (alto, tenor, bass) in zip(song["melody"], song["others"]):
+        steps = lambda *notes: [int(step in {(n - song["home"]) % 12 for n in notes}) for step in range(12)]
+        rows.append(steps(note, alto, tenor, bass) + steps(alto) + steps(tenor))
+    return np.array(rows)
 
 
 def train(songs):
@@ -63,17 +71,19 @@ def train(songs):
         melody_moves[mode] /= melody_moves[mode].sum(axis=1, keepdims=True)
 
     # Part 2: a small neural network. Question: a melody note and its neighbours.
-    # Answer: twelve yes/no values, one for each note that could be in the chord.
-    questions = np.concatenate([describe(s["melody"], s["home"], s["mode"]) for s in songs])
-    answers = np.array(
-        [[(s["home"] + step) % 12 in chord for step in range(12)] for s in songs for chord in s["chords"]],
-        dtype=int,
-    )
+    # Answer: what the other voices sang there.
+    questions, answers = [], []
+    for song in songs:
+        # Bach liked to end sad songs on a happy chord. That sounds odd in most other music,
+        # so the model does not get to see the last note of songs in a minor key.
+        end = -1 if song["mode"] == "minor" else None
+        questions.append(describe(song["melody"], song["home"], song["mode"])[:end])
+        answers.append(right_answers(song)[:end])
     # We stop after 15 rounds on purpose. With more, it starts memorizing the songs.
     network = MLPClassifier(hidden_layer_sizes=(64,), alpha=1.0, max_iter=15, learning_rate_init=0.002, random_state=0)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ConvergenceWarning)
-        network.fit(questions, answers)
+        network.fit(np.concatenate(questions), np.concatenate(answers))
 
     return {"melody_notes": melody_notes, "melody_moves": melody_moves, "network": network}
 
@@ -85,16 +95,20 @@ def third_above(note, home, mode):
 
 
 def test(model, songs):
-    """On songs the model has not seen: how many harmony notes are in the real chord?"""
-    total = rule_fits = model_fits = 0
+    """On songs the model has not seen, return the share of notes where ..."""
+    counts = {"rule fits": 0, "above fits": 0, "below fits": 0, "same note": 0}
+    total = 0
     for song in songs:
-        rule = [third_above(note, song["home"], song["mode"]) for note in song["melody"]]
-        line, _ = harmonize(model, song["melody"])  # it has to work out the key by itself
-        for chord, rule_note, model_note in zip(song["chords"], rule, line):
+        melody = song["melody"]
+        above, below, _ = harmonize(model, melody)  # it has to work out the key by itself
+        for note, others, high, low in zip(melody, song["others"], above, below):
+            chord = {n % 12 for n in [note, *others]}
             total += 1
-            rule_fits += rule_note % 12 in chord
-            model_fits += model_note % 12 in chord
-    return rule_fits / total, model_fits / total
+            counts["rule fits"] += third_above(note, song["home"], song["mode"]) % 12 in chord
+            counts["above fits"] += high % 12 in chord
+            counts["below fits"] += low % 12 in chord
+            counts["same note"] += high % 12 == low % 12
+    return {name: count / total for name, count in counts.items()}
 
 
 def main():
@@ -113,10 +127,12 @@ def main():
     exam = [song for song, tune in zip(songs, tunes) if tune in hidden]
 
     print(f"Training on {len(practice)} songs, testing on {len(exam)} others...")
-    rule_score, model_score = test(train(practice), exam)
+    score = test(train(practice), exam)
     print("Harmony notes that fit the real chord:")
-    print(f"  always a third above:  {rule_score:.0%}  (and this rule is told the key)")
-    print(f"  trained model:         {model_score:.0%}  (finds the key by itself)\n")
+    print(f"  always a third above:     {score['rule fits']:.0%}  (and this rule is told the key)")
+    print(f"  trained singer above:     {score['above fits']:.0%}  (finds the key by itself)")
+    print(f"  trained singer below:     {score['below fits']:.0%}")
+    print(f"Both singers on the same note: {score['same note']:.0%} of the time\n")
 
     MODEL_FILE.parent.mkdir(exist_ok=True)
     joblib.dump(train(songs), MODEL_FILE)  # the test is done, so now learn from every song

@@ -10,6 +10,8 @@ How it works:
   3. Turn them into a line with your expression on top   (make_harmony_curve)
   4. Make a copy of your voice sing that line            (sing_curve)
   5. Loosen it, like a second singer                     (humanize)
+  6. Guess if it sounds better above or below you, and learn from your answer
+                                                         (side_model.py does this)
 """
 
 import sys
@@ -23,15 +25,15 @@ import soundfile as sf
 
 from harmony_model import harmonize, load_model
 from phase1_notes import detect_pitch, group_into_notes, name_notes
+from side_model import chance_of_above, load_choices, measure, save_choice
 
 call = parselmouth.praat.call  # runs a command from Praat, a voice analysis program
 
 DEFAULT_FILE = Path("recordings/my_voice.wav")
-HARMONY_FILE = Path("recordings/harmony_only.wav")
-MIX_FILE = Path("recordings/harmony_mix.wav")
+OUTPUT_FOLDER = Path("recordings")
 
 KEY = None  # None = let the model work it out, or set it yourself, e.g. "C major" or "A minor"
-SIDE = "below"  # where the second singer is: "below" or "above" you
+SIDE = "auto"  # "auto" = make both and guess which is better, or always "above" or "below"
 
 GLIDE_SECONDS = 0.08  # how long the harmony takes to slide from one note to the next
 LATE_SECONDS = 0.02  # the second singer comes in slightly after you...
@@ -61,13 +63,16 @@ def track_expression(voice, sample_rate, notes):
     return pitch.xs(), librosa.hz_to_midi(hz)
 
 
-def make_harmony_curve(times, midi, notes, offset, glide_seconds):
+def make_harmony_curve(times, midi, notes, glide_seconds):
     """Return the pitch the second singer should have at each moment, as MIDI numbers."""
     # The harmony's own melody. It changes note halfway through any gap between yours.
     starts = np.array([note["start"] for note in notes])
     ends = np.array([note["end"] for note in notes])
     changes = (ends[:-1] + starts[1:]) / 2
-    harmony = np.array([note["harmony"] for note in notes]) + offset  # in tune with you
+
+    # Nobody sings exactly on the piano keys. So if you sing a note a little low, the second
+    # singer goes a little low too, and the two of you stay in tune with each other.
+    harmony = np.array([note["harmony"] + note["pitch"] - note["midi"] for note in notes])
     steps = harmony[np.searchsorted(changes, times, side="right")]
 
     # A moving average turns each sudden step into a short slide.
@@ -107,10 +112,10 @@ def sing_curve(voice, sample_rate, times, curve, notes):
     return call(manipulation, "Get resynthesis (overlap-add)").values[0]
 
 
-def humanize(audio, sample_rate, late_seconds, wander_seconds):
+def humanize(audio, sample_rate, late_seconds, wander_seconds, seed=1):
     """Let the timing drift a little. Drifting timing also makes the pitch drift slightly."""
     seconds = np.arange(len(audio)) / sample_rate
-    random = np.random.default_rng(seed=1)  # a fixed seed gives the same result every run
+    random = np.random.default_rng(seed)  # the same seed always gives the same drift
 
     # One random delay per second, with a smooth curve drawn through them.
     anchors = np.arange(0, seconds[-1] + 2)
@@ -141,6 +146,28 @@ def play(label, audio, sample_rate):
     sd.wait()
 
 
+def make_version(voice, sample_rate, times, midi, notes, harmony_notes, seed=1):
+    """Return (harmony alone, harmony mixed with your voice) for one choice of notes."""
+    notes = [{**note, "harmony": harmony} for note, harmony in zip(notes, harmony_notes)]
+    curve = make_harmony_curve(times, midi, notes, GLIDE_SECONDS)
+    harmony = sing_curve(voice, sample_rate, times, curve, notes)
+    harmony = humanize(harmony, sample_rate, LATE_SECONDS, WANDER_SECONDS, seed)
+    return harmony, mix(voice, harmony, HARMONY_VOLUME)
+
+
+def ask_which_was_better():
+    """Return "above", "below", "both", "neither", or None if you skip the question."""
+    answers = {"a": "above", "b": "below", "2": "both", "0": "neither", "": None}
+    print("\nWhich sounded good?  a = above, b = below, 2 = both, 0 = neither, Enter = skip")
+    while True:
+        answer = input("Your answer: ").strip().lower()
+        if answer in answers:
+            return answers[answer]
+        if answer in answers.values():  # the whole word works too
+            return answer
+        print("Please type a, b, 2, 0, or just press Enter.")
+
+
 def main():
     audio_file = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_FILE
     if not audio_file.exists():
@@ -153,39 +180,51 @@ def main():
     notes = group_into_notes(times, midi)
     if not notes:
         sys.exit("No notes found. Try singing louder, closer to the mic, on a steady 'la'.")
-    offset = name_notes(notes)
+    name_notes(notes)
 
-    melody = [note["midi"] for note in notes]
-    harmony_notes, keys = harmonize(model, melody, SIDE, KEY)
-    for note, harmony_note in zip(notes, harmony_notes):
-        note["harmony"] = harmony_note
+    # Two second singers, each with their own part: one above you and one below you.
+    above, below, keys = harmonize(model, [note["midi"] for note in notes], KEY)
 
     likely = sorted(keys.items(), key=lambda item: -item[1])[:3]
     names = [f"{librosa.midi_to_note(home, octave=False)} {mode} {chance:.0%}" for (home, mode), chance in likely]
     print(f"Key: {', '.join(names)}\n")
 
-    print(" start   you    harmony")
-    for note in notes:
-        print(f"{note['start']:5.2f}s   {librosa.midi_to_note(note['midi']):<5}  {librosa.midi_to_note(note['harmony'])}")
+    print(" start   above   you    below")
+    for note, high, low in zip(notes, above, below):
+        high, you, low = librosa.midi_to_note([high, note["midi"], low])
+        print(f"{note['start']:5.2f}s   {high:<5}   {you:<5}  {low}")
 
     # sr=None keeps the recording's own sample rate, for the best sound quality.
     voice, sample_rate = librosa.load(audio_file, sr=None)
     voice = librosa.util.normalize(voice) * VOICE_LEVEL
-
     times, midi = track_expression(voice, sample_rate, notes)
-    curve = make_harmony_curve(times, midi, notes, offset, GLIDE_SECONDS)
-    harmony = sing_curve(voice, sample_rate, times, curve, notes)
-    harmony = humanize(harmony, sample_rate, LATE_SECONDS, WANDER_SECONDS)
-    mixed = mix(voice, harmony, HARMONY_VOLUME)
 
-    HARMONY_FILE.parent.mkdir(exist_ok=True)
-    sf.write(HARMONY_FILE, harmony, sample_rate)
-    sf.write(MIX_FILE, mixed, sample_rate)
-    print(f"\nSaved {HARMONY_FILE} and {MIX_FILE}\n")
+    OUTPUT_FOLDER.mkdir(exist_ok=True)
+    mixes = {}
+    for side, harmony_notes in (("above", above), ("below", below)):
+        harmony, mixes[side] = make_version(voice, sample_rate, times, midi, notes, harmony_notes)
+        sf.write(OUTPUT_FOLDER / f"harmony_{side}.wav", harmony, sample_rate)
+        sf.write(OUTPUT_FOLDER / f"mix_{side}.wav", mixes[side], sample_rate)
+    print(f"\nSaved both versions in {OUTPUT_FOLDER}/: mix_above.wav and mix_below.wav")
+    print("(harmony_above.wav and harmony_below.wav are the second singer alone)\n")
 
-    play("you", voice, sample_rate)
-    play("the harmony alone", harmony, sample_rate)
-    play("both together", mixed, sample_rate)
+    if SIDE != "auto":
+        play(f"you with the harmony {SIDE}", mixes[SIDE], sample_rate)
+        return
+
+    height, note_length = measure(notes)
+    choices = load_choices()
+    chance = chance_of_above(height, note_length, choices)
+    pick, other = ("above", "below") if chance >= 0.5 else ("below", "above")
+    print(f"My pick: {pick} ({max(chance, 1 - chance):.0%} sure. Your choices so far: {len(choices)})")
+
+    play(f"my pick, {pick} you", mixes[pick], sample_rate)
+    play(f"the other one, {other} you", mixes[other], sample_rate)
+
+    choice = ask_which_was_better()
+    if choice:
+        save_choice(height, note_length, choice, notes)
+        print(f"Saved. Your choices so far: {len(choices) + 1}")
 
 
 if __name__ == "__main__":

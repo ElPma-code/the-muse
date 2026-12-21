@@ -1,10 +1,14 @@
-"""The harmony model: given a melody, which harmony notes would fit?
+"""The harmony model: given a melody, what would a high and a low second singer sing?
 
 train_harmony.py teaches the model. phase2_harmony.py uses it on your singing.
 
 Notes are MIDI numbers (60 = middle C). To the model, a note is its distance from the
 home note of the song, from 0 to 11. That way it learns "a note 2 above home" once,
 instead of learning it separately for all 12 keys.
+
+The two singers have their own parts, learned from two different voices in real songs:
+  below   the alto: deep and steady, it holds notes while you move
+  above   the tenor, sung an octave higher: it follows the shape of your melody
 """
 
 from pathlib import Path
@@ -20,8 +24,14 @@ MODES = ["major", "minor"]
 NOTES_AROUND = 4  # how many notes before and after the model looks at: this is the context
 NOTHING = 12  # stands for "no note here", before the song starts or after it ends
 
-CLOSEST, FARTHEST = 3, 9  # the harmony stays 3 to 9 semitones away from the melody
-MOVE_COST = 0.05  # higher = a calmer harmony line that jumps around less
+# How far each singer may be from you, in semitones. The high singer stays close: in 50 songs
+# rated by ear, high harmonies that went far above the melody were the ones that sounded wrong.
+ABOVE = range(3, 6)  # 3, 4 or 5 above you
+BELOW = range(-9, -2)  # 9 to 3 below you
+
+MOVE_COST = 0.15  # higher = calmer lines that jump around less
+PART_WEIGHT = 0.5  # how much to follow the singer's usual part, next to "does it fit the chord"
+SAME_NOTE_COST = 1.0  # higher = the two singers are more different from each other
 
 
 def describe(melody, home, mode):
@@ -55,33 +65,38 @@ def key_chances(model, melody):
 
 
 def note_chances(model, melody, keys):
-    """For each melody note, return the chance that C, C#, D, ... would fit under it.
+    """For each melody note, return three rows of 12 chances, one for each of C, C#, D, ...
+
+    "chord": would this note fit the chord?  "alto", "tenor": would that singer sing it?
 
     If the key is unclear, every likely key gets a vote. Notes that work in all of them
     win, so a wrong guess about the key does not turn into a wrong note.
     """
-    chances = np.zeros((len(melody), 12))
+    chances = {"chord": 0, "alto": 0, "tenor": 0}
     for (home, mode), key_chance in keys.items():
         if key_chance > 0.01:
-            fits = model["network"].predict_proba(describe(melody, home, mode))
-            chances += key_chance * np.roll(fits, home, axis=1)  # from steps back to notes
+            answers = model["network"].predict_proba(describe(melody, home, mode))
+            # The network gives 36 answers per note: 12 for the chord, 12 for each singer.
+            for name, part in zip(chances, np.split(answers, 3, axis=1)):
+                chances[name] += key_chance * np.roll(part, home, axis=1)  # from steps back to notes
     return chances
 
 
-def choose_line(melody, chances, side):
+def choose_line(melody, chord, part, distances, avoid=None):
     """Pick the harmony line that fits best as a whole, not one note at a time.
 
     This is the Viterbi algorithm: for every option at every note, remember the best way
     to get there. At the end, follow the best path backwards.
     """
-    distances = np.arange(CLOSEST, FARTHEST + 1)
-    if side == "below":
-        distances = -distances
+    distances = np.array(distances)
+    likes = np.log(np.maximum(chord, 0.001)) + PART_WEIGHT * np.log(np.maximum(part, 0.001))
 
     score, came_from, previous = None, [], None
-    for note, chance in zip(melody, chances):
+    for i, note in enumerate(melody):
         options = note + distances
-        fit = np.log(np.maximum(chance[options % 12], 0.001))
+        fit = likes[i][options % 12]
+        if avoid is not None:
+            fit = fit - SAME_NOTE_COST * ((options - avoid[i]) % 12 == 0)
 
         if score is None:
             score = fit
@@ -100,14 +115,18 @@ def choose_line(melody, chances, side):
     return [int(note + distances[choice]) for note, choice in zip(melody, reversed(path))]
 
 
-def harmonize(model, melody, side="below", key=None):
-    """Return (harmony notes, key chances) for a melody. Set key to e.g. "G major" to force it."""
+def harmonize(model, melody, key=None):
+    """Return (notes above, notes below, key chances). Set key to e.g. "G major" to force it."""
     if key:
         home_name, mode = key.split()
         keys = {(librosa.note_to_midi(home_name) % 12, mode): 1.0}
     else:
         keys = key_chances(model, melody)
-    return choose_line(melody, note_chances(model, melody, keys), side), keys
+    chances = note_chances(model, melody, keys)
+
+    below = choose_line(melody, chances["chord"], chances["alto"], BELOW)
+    above = choose_line(melody, chances["chord"], chances["tenor"], ABOVE, avoid=below)
+    return above, below, keys
 
 
 def load_model():
