@@ -22,6 +22,10 @@ MAX_DRIFT = 0.7  # semitones a voice may wobble and still count as the same note
 MIN_NOTE_SECONDS = 0.1  # anything shorter is a slide or a glitch, not a note
 QUIET = 0.1  # ignore moments below 10% of your loudest singing (room noise, breaths)
 
+# A very short note, very far from the notes around it, is a mistake by the pitch tracker.
+MISTAKE_SECONDS = 0.3
+MISTAKE_JUMP = 8  # semitones
+
 
 def detect_pitch(audio, sample_rate):
     """Return (times, midi): the pitch at each moment, with NaN where nobody is singing."""
@@ -66,7 +70,19 @@ def group_into_notes(times, midi):
             current.append(pitch)
 
     finish_note(times[-1])
-    return notes
+    return drop_mistakes(notes)
+
+
+def drop_mistakes(notes):
+    """Remove short notes that jump far away from both neighbours, e.g. F4, A5, D4."""
+    kept = []
+    for i, note in enumerate(notes):
+        neighbours = notes[max(i - 1, 0) : i] + notes[i + 1 : i + 2]
+        short = note["end"] - note["start"] < MISTAKE_SECONDS
+        far = all(abs(note["pitch"] - other["pitch"]) >= MISTAKE_JUMP for other in neighbours)
+        if not (neighbours and short and far):
+            kept.append(note)
+    return kept
 
 
 def name_notes(notes):
